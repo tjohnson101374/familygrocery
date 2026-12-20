@@ -1,5 +1,6 @@
 {
   "functions": {
-    "api/recipe-image.js": { "maxDuration": 60 }
+    "api/recipe-image.js": { "maxDuration": 60 },
+    "api/dinner-ideas.js": { "maxDuration": 60 }
   }
 }

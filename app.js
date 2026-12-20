@@ -1358,6 +1358,7 @@ onValue(ref(recipesDb, "customRecipes"), snap => {
   }));
   if (rxSeen() === null || activeStore === "recipes") markRecipesSeen();
   if (activeStore === "recipes") renderRecipes();
+  if (activeStore === "meals") renderIdeas();       // an idea just saved as a recipe becomes a link
   renderTabs();
 });
 
@@ -2724,6 +2725,9 @@ onValue(ref(db, "dinnerIdeas"), snap => {
   dinnerIdeas = Object.entries(snap.val() || {}).map(([key, v]) => ({
     key, name: v.name || "", kind: v.kind || "note", refId: v.refId || "",
     order: Number(v.order) || 0, cooked: v.cooked === true, day: v.day || "",
+    // Only "idea" dinners (thought up by Claude) carry their own recipe.
+    week: v.week || "",
+    blurb: v.blurb || "", time: v.time || "", ingredients: asList(v.ingredients).map(String), steps: asList(v.steps).map(String),
   })).filter(i => i.name).sort((a, b) => a.order - b.order);
   if (activeStore === "meals") renderIdeas();
   if (sheetRender && sheetKind === "shop") sheetRender();
@@ -2901,13 +2905,24 @@ const DW_VIBES = [
 ];
 const DW_MIX = [["go", "Mostly go-tos"], ["balanced", "A bit of both"], ["recipes", "Mostly recipes"]];
 
-const dw = { opts: { n: 5, vibes: new Set(), mix: "balanced", text: "" }, step: "ask", draft: [] };
+const dw = { opts: { n: 5, vibes: new Set(), mix: "balanced", fresh: 1, week: 0, text: "" }, step: "ask", draft: [] };
 
 // Meals made in the last two weeks (or already planned ahead) sit out.
-function dwRecent() {
+// Which week is being planned: 0 = this week, 1 = next. Planning on a weekend
+// is almost always for the week ahead, so that's the default then.
+const dwDefaultWeek = () => [0, 6].includes(new Date().getDay()) ? 1 : 0;
+
+function dwWeekRange(offset) {
+  const d = weekDates(offset).map(s => new Date(s + "T00:00:00"));
+  const md = x => x.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  return `${md(d[0])} \u2013 ${md(d[6])}`;
+}
+
+function dwRecent(weekOffset) {
   const names = new Set(), ids = new Set();
-  const from = new Date(); from.setDate(from.getDate() - 14);
-  const to   = new Date(); to.setDate(to.getDate() + 7);
+  const monday = new Date(weekDates(weekOffset || 0)[0] + "T00:00:00");
+  const from = new Date(monday); from.setDate(from.getDate() - 14);
+  const to   = new Date(monday); to.setDate(to.getDate() + 6);
   const a = localDateStr(from), b = localDateStr(to);
   Object.entries(mealPlanData.weekly || {}).forEach(([d, v]) => {
     if (d < a || d > b || !v || !v.dinner) return;
@@ -2929,7 +2944,7 @@ function dwParse(text) {
 }
 
 function dwPool(opts) {
-  const recent = dwRecent();
+  const recent = dwRecent(opts.week);
   const { avoid } = dwParse(opts.text);
   const blocked = (text, protein) => avoid.some(w => text.toLowerCase().includes(w) || protein === w);
   const out = [];
@@ -3040,9 +3055,71 @@ function dwBuild(opts) {
   return items.concat(dwDraft(opts, opts.n - items.length, items));
 }
 
+// ── New ideas from Claude (api/dinner-ideas.js) ──────────────────
+// Dishes not in the recipe box. They carry their own ingredients and steps
+// and can be saved to the recipes with one tap once they've earned it.
+const dwFreshSeen = new Set();       // names already offered, so they don't come back
+const dwShuffle = list => list.map(x => [Math.random(), x]).sort((a, b) => a[0] - b[0]).map(p => p[1]);
+
+async function dwFetchIdeas(opts, count, keep) {
+  if (count <= 0) return [];
+  const liked = [...allRecipes().filter(r => ratingOf(r) >= 4).map(r => r.name), ...gotos.map(g => g.name)];
+  const avoid = dwParse(opts.text).avoid.map(a => "no " + a).join(", ");
+  const body = {
+    count: Math.min(3, count),
+    vibes: [...opts.vibes],
+    text:  avoid,
+    liked: dwShuffle(liked).slice(0, 20),
+    have:  [...keep.map(k => k.name), ...dinnerIdeas.map(i => i.name), ...dwFreshSeen].slice(-60),
+    freezer: opts.vibes.has("freezer")
+      ? freezerItems.filter(i => i.qty > 0).map(i => i.name.replace(/\s*\(.*?\)/g, "")) : [],
+  };
+  try {
+    const res  = await fetch("/api/dinner-ideas", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { showToast(data.error || "Couldn't get new ideas just now"); return []; }
+    return (data.ideas || []).map(i => {
+      dwFreshSeen.add(i.name);
+      return { kind: "idea", name: i.name, refId: "", protein: "", why: ["✨ new idea", i.time].filter(Boolean),
+        blurb: i.blurb, time: i.time, ingredients: i.ingredients, steps: i.steps };
+    });
+  } catch {
+    showToast("Couldn't reach the idea maker");
+    return [];
+  }
+}
+
+// A whole draft: your own dinners plus however many new ideas were asked for.
+// If the new ideas can't be fetched, your own dinners fill in.
+async function dwBuildAll(opts) {
+  const fresh = Math.min(opts.fresh || 0, opts.n);
+  const items = dwBuild({ ...opts, n: opts.n - fresh });
+  const made  = await dwFetchIdeas(opts, fresh, items);
+  const all   = items.concat(made);
+  return all.concat(dwDraft(opts, opts.n - all.length, all));
+}
+
+// The record that goes into dinnerIdeas for a pick.
+const ideaRecord = (x, order) => ({
+  name: x.name, kind: x.kind, order, cooked: false,
+  ...(x.refId ? { refId: x.refId } : {}),
+  ...(x.kind === "idea" ? { blurb: x.blurb || "", time: x.time || "", ingredients: x.ingredients || [], steps: x.steps || [] } : {}),
+});
+
+// Busy state for a button while something is being fetched.
+async function dwBusy(btn, label, work) {
+  const was = btn.textContent;
+  btn.disabled = true; btn.textContent = label;
+  try { return await work(); }
+  finally { btn.disabled = false; btn.textContent = was; }
+}
+
 // ── The wizard ───────────────────────────────────────────────────
 function openWizard() {
   dw.step = "ask"; dw.draft = []; dwPassed.clear();
+  dw.opts.week = dwDefaultWeek();
   openSheet("wizard", "Plan my week", renderWizard);
 }
 
@@ -3051,6 +3128,12 @@ function renderWizard() {
   const o = dw.opts;
 
   if (dw.step === "ask") {
+    body.appendChild(dwEl("div", "rx-h", "Which week are we planning?"));
+    const wRow = dwEl("div", "dw-pills");
+    [0, 1].forEach(off => wRow.appendChild(dwPill(
+      `${WEEK_LABELS[off]} \u00b7 ${dwWeekRange(off)}`, o.week === off, () => { o.week = off; renderWizard(); })));
+    body.appendChild(wRow);
+
     body.appendChild(dwEl("div", "rx-h", "How many dinners do we need?"));
     const nRow = dwEl("div", "dw-pills");
     [2, 3, 4, 5, 6, 7].forEach(n => nRow.appendChild(dwPill(String(n), o.n === n, () => { o.n = n; renderWizard(); })));
@@ -3077,6 +3160,13 @@ function renderWizard() {
     link.onclick = () => { closeSheet(); openGotoSheet(); };
     body.appendChild(link);
 
+    body.appendChild(dwEl("div", "rx-h", "New ideas from Claude"));
+    const fRow = dwEl("div", "dw-pills");
+    [[0, "None"], [1, "1"], [2, "2"], [3, "3"]].forEach(([n, label]) =>
+      fRow.appendChild(dwPill(label, o.fresh === n, () => { o.fresh = n; renderWizard(); })));
+    body.appendChild(fRow);
+    body.appendChild(dwEl("p", "dw-note", "Dishes that aren't in your recipes yet. If you like one, save it to your recipes."));
+
     body.appendChild(dwEl("div", "rx-h", "Anything specific? (optional)"));
     const txt = dwEl("input", "dw-input");
     txt.placeholder = "tacos one night, no fish\u2026";
@@ -3086,11 +3176,11 @@ function renderWizard() {
     body.appendChild(txt);
 
     const go = dwEl("button", "dw-btn big", "Show me a week");
-    go.onclick = () => {
-      dw.draft = dwBuild(o);
-      if (!dw.draft.length) { showToast("Nothing to pick from yet \u2014 add some go-to meals or recipes"); return; }
-      dw.step = "draft"; renderWizard();
-    };
+    go.onclick = () => dwBusy(go, o.fresh ? "Thinking up ideas\u2026" : "One sec\u2026", async () => {
+      const draft = await dwBuildAll(o);
+      if (!draft.length) { showToast("Nothing to pick from yet \u2014 add some go-to meals or recipes"); return; }
+      dw.draft = draft; dw.step = "draft"; renderWizard();
+    });
     body.appendChild(go);
     return;
   }
@@ -3103,13 +3193,17 @@ function renderWizard() {
       main.appendChild(dwEl("div", "dw-item-name", it.name));
       const sub = [it.kind === "goto" ? "go-to" : it.kind === "recipe" ? "recipe" : "", ...it.why].filter(Boolean).join(" \u00b7 ");
       if (sub) main.appendChild(dwEl("div", "dw-item-sub", sub));
+      if (it.kind === "idea" && it.blurb) main.appendChild(dwEl("div", "dw-item-sub", it.blurb));
       const swap = dwEl("button", "idea-act", "🔄"); swap.title = "Swap for something else";
-      swap.onclick = () => {
-        const rest = dw.draft.filter((_, j) => j !== i);
-        const next = dwNext(o, rest, dw.draft[i]);
-        if (!next) { showToast("No other ideas to swap in"); return; }
-        dw.draft[i] = next; renderWizard();
-      };
+      swap.onclick = () => dwBusy(swap, "\u2026", async () => {
+        const rest = dw.draft.filter(x => x !== it);
+        let next = null;
+        if (it.kind === "idea") { dwPass(it.name); next = (await dwFetchIdeas(o, 1, rest))[0] || null; }
+        if (!next) next = dwNext(o, rest, it);
+        const at = dw.draft.indexOf(it);
+        if (!next || at < 0) { if (!next) showToast("No other ideas to swap in"); return; }
+        dw.draft[at] = next; renderWizard();
+      });
       const del = dwEl("button", "idea-act", "✕"); del.title = "Drop it";
       del.onclick = () => { dwPass(it.name); dw.draft.splice(i, 1); renderWizard(); };
       row.append(main, swap, del);
@@ -3122,9 +3216,17 @@ function renderWizard() {
       if (!next) { showToast("No more ideas to add"); return; }
       dw.draft.push(next); renderWizard();
     };
+    const fresh = dwEl("button", "dw-btn ghost", "✨ A new idea");
+    fresh.onclick = () => dwBusy(fresh, "Thinking\u2026", async () => {
+      const got = (await dwFetchIdeas(o, 1, dw.draft))[0];
+      if (got) { dw.draft.push(got); renderWizard(); }
+    });
     const again = dwEl("button", "dw-btn ghost", "🎲 Try a different week");
-    again.onclick = () => { dw.draft.forEach(it => dwPass(it.name)); dw.draft = dwBuild(o); renderWizard(); };
-    const row2 = dwEl("div", "dw-row"); row2.append(more, again);
+    again.onclick = () => dwBusy(again, "Thinking\u2026", async () => {
+      dw.draft.forEach(it => dwPass(it.name));
+      dw.draft = await dwBuildAll(o); renderWizard();
+    });
+    const row2 = dwEl("div", "dw-row"); row2.append(more, fresh, again);
     body.appendChild(row2);
 
     if (dinnerIdeas.some(i => !i.cooked)) {
@@ -3132,7 +3234,7 @@ function renderWizard() {
     }
     const save = dwEl("button", "dw-btn big", "Save this week");
     save.disabled = !dw.draft.length;
-    save.onclick = async () => { await saveIdeas(dw.draft); dw.step = "done"; renderWizard(); };
+    save.onclick = async () => { await saveIdeas(dw.draft, weekDates(o.week)[0]); dw.step = "done"; renderWizard(); };
     const back = dwEl("button", "dw-link", "\u2190 Change my answers");
     back.onclick = () => { dw.step = "ask"; renderWizard(); };
     body.append(save, back);
@@ -3141,8 +3243,9 @@ function renderWizard() {
 
   // done
   body.appendChild(dwEl("div", "dw-done-emoji", "🎉"));
-  body.appendChild(dwEl("div", "dw-done-title", "Your week is saved"));
-  body.appendChild(dwEl("p", "dw-note center", "It's at the top of the Meals tab. Put dinners on nights, swap them, or tick them off whenever."));
+  body.appendChild(dwEl("div", "dw-done-title", `Your week is saved \u00b7 ${dwWeekRange(dw.opts.week)}`));
+  body.appendChild(dwEl("p", "dw-note center", "It's at the top of the Meals tab. Swap dinners or tick them off whenever."));
+  renderNightPicker(body);
   const shop = dwEl("button", "dw-btn big", "🛒 Check what we need to buy");
   shop.onclick = () => { closeSheet(); openShopCheck(); };
   const close = dwEl("button", "dw-btn ghost", "Done");
@@ -3150,22 +3253,68 @@ function renderWizard() {
   body.append(shop, close);
 }
 
-async function saveIdeas(list) {
+async function saveIdeas(list, week) {
   const obj = {};
   list.forEach((x, i) => {
     const key = push(ref(db, "dinnerIdeas")).key;
-    obj[key] = { name: x.name, kind: x.kind, order: i, cooked: false, ...(x.refId ? { refId: x.refId } : {}) };
+    obj[key] = { ...ideaRecord(x, i), week };
   });
   await set(ref(db, "dinnerIdeas"), list.length ? obj : null);
 }
 
 async function addIdea(item, order) {
-  await push(ref(db, "dinnerIdeas"), {
-    name: item.name, kind: item.kind, order, cooked: false, ...(item.refId ? { refId: item.refId } : {}),
+  const week = (dinnerIdeas.find(i => i.week) || {}).week;
+  await push(ref(db, "dinnerIdeas"), { ...ideaRecord(item, order), ...(week ? { week } : {}) });
+}
+
+// A Claude-made dinner earns a place in the recipes with one tap. It then
+// becomes a normal recipe idea, so the recipe opens from the card as usual.
+async function saveIdeaAsRecipe(idea) {
+  const guess = rxfGuess([idea.name, ...idea.ingredients, ...idea.steps].join("\n"));
+  const entry = {
+    name: idea.name, serves: "4", prep: "", cook: idea.time, cookLabel: "cook",
+    protein: guess.protein, dish: guess.dish, method: guess.method,
+    category: guess.dish === "dessert" ? "dessert" : guess.dish === "breakfast" ? "breakfast" : "main",
+    ingredients: idea.ingredients, steps: idea.steps,
+    source: "Dinner idea from Claude", updatedAt: Date.now(), addedBy: familyId,
+  };
+  const saved = await push(ref(recipesDb, "customRecipes"), entry);
+  await set(ref(db, `dinnerIdeas/${idea.key}`), {
+    ...ideaRecord({ name: idea.name, kind: "recipe", refId: "my-" + saved.key }, idea.order),
+    cooked: idea.cooked, ...(idea.day ? { day: idea.day } : {}), ...(idea.week ? { week: idea.week } : {}),
+  });
+  closeSheet();
+  showToast(`Saved "${idea.name}" to your recipes`);
+}
+
+function openIdeaView(idea) {
+  openSheet("idea", idea.name, () => {
+    const body = sheetBody();
+    if (idea.blurb) body.appendChild(dwEl("p", "iv-blurb", idea.blurb));
+    if (idea.time)  body.appendChild(dwEl("div", "iv-meta", `\u23F1 ${idea.time}`));
+    body.appendChild(dwEl("div", "rx-h", "Ingredients"));
+    const ul = dwEl("ul", "iv-list");
+    idea.ingredients.forEach(t => ul.appendChild(dwEl("li", "", t)));
+    body.appendChild(ul);
+    body.appendChild(dwEl("div", "rx-h", "Steps"));
+    const ol = dwEl("ol", "iv-list iv-steps");
+    idea.steps.forEach(t => ol.appendChild(dwEl("li", "", t)));
+    body.appendChild(ol);
+    const save = dwEl("button", "dw-btn big", "📖 Save to my recipes");
+    save.onclick = () => dwBusy(save, "Saving\u2026", () => saveIdeaAsRecipe(idea));
+    body.appendChild(save);
   });
 }
 
 // ── The ideas card on the Meals tab ──────────────────────────────
+// "This week", "Next week" or the dates, for the Monday the ideas were planned for.
+function ideasWeekLabel(monday) {
+  const off = [0, 1].find(o => weekDates(o)[0] === monday);
+  if (off !== undefined) return `${WEEK_LABELS[off].toLowerCase()} \u00b7 ${dwWeekRange(off)}`;
+  const d = new Date(monday + "T00:00:00");
+  return "week of " + d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
 function renderIdeas() {
   const area = document.getElementById("ideas-area");
   if (!area) return;
@@ -3173,7 +3322,11 @@ function renderIdeas() {
   const card = dwEl("div", "ideas-card");
 
   const head = dwEl("div", "ideas-head");
-  head.appendChild(dwEl("div", "ideas-title", "✨ Dinner ideas"));
+  const forWeek = (dinnerIdeas.find(i => i.week) || {}).week;
+  const weekLabel = forWeek && ideasWeekLabel(forWeek);
+  const title = dwEl("div", "ideas-title", "✨ Dinner ideas");
+  if (weekLabel) title.appendChild(dwEl("span", "ideas-week", weekLabel));
+  head.appendChild(title);
   const plan = dwEl("button", "dw-btn small", dinnerIdeas.length ? "Plan a new week" : "Plan my week");
   plan.onclick = openWizard;
   head.appendChild(plan);
@@ -3193,10 +3346,12 @@ function renderIdeas() {
     const recipe = idea.kind === "recipe" ? recipeById(idea.refId) : null;
     const nm = dwEl("div", "idea-name", idea.name);
     if (recipe) { nm.classList.add("link"); nm.onclick = () => openRecipe(recipe); }
+    if (idea.kind === "idea" && idea.ingredients.length) { nm.classList.add("link"); nm.onclick = () => openIdeaView(idea); }
     main.appendChild(nm);
     const tags = [];
     if (idea.kind === "recipe") tags.push("recipe");
     if (idea.kind === "goto") tags.push("go-to");
+    if (idea.kind === "idea") tags.push("✨ new idea" + (idea.time ? ` \u00b7 ${idea.time}` : ""));
     const planned = idea.day && ((mealPlanData.weekly || {})[idea.day] || {}).dinner;
     if (planned && dwKey(planned) === dwKey(idea.name)) {
       tags.push("📅 " + new Date(idea.day + "T00:00:00").toLocaleDateString("en-US", { weekday: "short" }));
@@ -3206,12 +3361,14 @@ function renderIdeas() {
     const cal = dwEl("button", "idea-act", "📅"); cal.title = "Put it on a night";
     cal.onclick = () => openDayPicker(idea);
     const swap = dwEl("button", "idea-act", "🔄"); swap.title = "Swap for something else";
-    swap.onclick = async () => {
-      const next = dwNext(dw.opts, dinnerIdeas.filter(i => i.key !== idea.key), idea);
+    swap.onclick = () => dwBusy(swap, "\u2026", async () => {
+      const others = dinnerIdeas.filter(i => i.key !== idea.key);
+      let next = null;
+      if (idea.kind === "idea") { dwPass(idea.name); next = (await dwFetchIdeas(dw.opts, 1, others))[0] || null; }
+      if (!next) next = dwNext(dw.opts, others, idea);
       if (!next) { showToast("No other ideas to swap in"); return; }
-      await set(ref(db, `dinnerIdeas/${idea.key}`),
-        { name: next.name, kind: next.kind, order: idea.order, cooked: false, ...(next.refId ? { refId: next.refId } : {}) });
-    };
+      await set(ref(db, `dinnerIdeas/${idea.key}`), { ...ideaRecord(next, idea.order), ...(idea.week ? { week: idea.week } : {}) });
+    });
     const del = dwEl("button", "idea-act", "✕"); del.title = "Remove";
     del.onclick = () => remove(ref(db, `dinnerIdeas/${idea.key}`));
     row.append(circle, main, cal, swap, del);
@@ -3226,9 +3383,14 @@ function renderIdeas() {
       if (!next) { showToast("No more ideas to add"); return; }
       await addIdea(next, Math.max(-1, ...dinnerIdeas.map(i => i.order)) + 1);
     };
+    const fresh = dwEl("button", "dw-btn ghost small", "✨ A new idea");
+    fresh.onclick = () => dwBusy(fresh, "Thinking\u2026", async () => {
+      const got = (await dwFetchIdeas(dw.opts, 1, dinnerIdeas))[0];
+      if (got) await addIdea(got, Math.max(-1, ...dinnerIdeas.map(i => i.order)) + 1);
+    });
     const shop = dwEl("button", "dw-btn ghost small", "🛒 What do we need?");
     shop.onclick = openShopCheck;
-    foot.append(more, shop);
+    foot.append(more, fresh, shop);
   }
   const gt = dwEl("button", "dw-btn ghost small", `Go-to meals (${gotos.length})`);
   gt.onclick = openGotoSheet;
@@ -3238,12 +3400,79 @@ function renderIdeas() {
 }
 
 // ── Put an idea on a night ───────────────────────────────────────
+const dinnerOn = ds => ((mealPlanData.weekly || {})[ds] || {}).dinner || "";
+
+// Plans the idea's dinner on a night. If it was already on another night (and
+// that night still shows this dinner), that night is cleared first.
+async function dwPlaceIdea(idea, ds) {
+  if (idea.day && idea.day !== ds && dwKey(dinnerOn(idea.day)) === dwKey(idea.name)) {
+    await clearMeal("weekly", idea.day, "dinner");
+  }
+  await planMeal("weekly", ds, "dinner", idea.name, idea.kind === "recipe" ? idea.refId : undefined);
+  await update(ref(db, `dinnerIdeas/${idea.key}`), { day: ds });
+}
+
+// A night this idea is on right now (the plan still shows it), or "".
+const dwIdeaDay = idea => idea.day && dwKey(dinnerOn(idea.day)) === dwKey(idea.name) ? idea.day : "";
+
+// Drops each unplaced idea onto the next free night of the week, skipping
+// nights that have passed. Returns how many couldn't fit.
+async function dwFillNights(week) {
+  const today = localDateStr(new Date());
+  const free = weekDates(week).filter(ds => ds >= today && !dinnerOn(ds));
+  const todo = dinnerIdeas.filter(i => !i.cooked && !dwIdeaDay(i));
+  let n = 0;
+  for (const idea of todo) {
+    if (n >= free.length) break;
+    await dwPlaceIdea(idea, free[n++]);
+  }
+  return todo.length - n;
+}
+
+// The last step of the wizard: each dinner with the nights of the planned week.
+function renderNightPicker(body) {
+  const dates = weekDates(dw.opts.week);
+  body.appendChild(dwEl("div", "rx-h", "Put them on nights (optional)"));
+  body.appendChild(dwEl("p", "dw-note", "Tap a night to put a dinner on the Meal Plan. You can change it any time."));
+  dinnerIdeas.forEach(idea => {
+    const wrap = dwEl("div", "dw-night");
+    wrap.appendChild(dwEl("div", "dw-night-name", idea.name));
+    const row = dwEl("div", "ma-dayrow");
+    const mine = dwIdeaDay(idea);
+    dates.forEach(ds => {
+      const d = new Date(ds + "T00:00:00");
+      const taken = dinnerOn(ds);
+      const isMine = ds === mine;
+      const b = dwEl("button", "ma-day" + (isToday(d) ? " today" : "") + (isMine ? " dw-dayon" : taken ? " current" : ""),
+        d.toLocaleDateString("en-US", { weekday: "short" }));
+      b.onclick = async () => {
+        if (isMine) return;
+        if (taken) { showToast(`${displayDate(d)} already has "${taken}"`); return; }
+        await dwPlaceIdea(idea, ds);
+        renderWizard();
+      };
+      row.appendChild(b);
+    });
+    wrap.appendChild(row);
+    body.appendChild(wrap);
+  });
+  const fill = dwEl("button", "dw-btn ghost", "✨ Fill in the nights for me");
+  fill.onclick = () => dwBusy(fill, "Planning\u2026", async () => {
+    const left = await dwFillNights(dw.opts.week);
+    if (left) showToast(`${left} dinner${left === 1 ? "" : "s"} didn't fit \u2014 no free nights left`);
+    renderWizard();
+  });
+  body.appendChild(fill);
+}
+
 function openDayPicker(idea) {
   openSheet("day", "Put it on a night", () => {
     const body = sheetBody();
     body.appendChild(dwEl("div", "ma-meal", idea.name));
-    [0, 1].forEach(off => {
-      body.appendChild(dwEl("div", "rx-planhead", WEEK_LABELS[off] + " \u2014 dinner"));
+    // The week these ideas were planned for comes first.
+    const order = idea.week && idea.week === weekDates(1)[0] ? [1, 0] : [0, 1];
+    order.forEach(off => {
+      body.appendChild(dwEl("div", "rx-planhead", `${WEEK_LABELS[off]} (${dwWeekRange(off)}) \u2014 dinner`));
       const row = dwEl("div", "ma-dayrow");
       weekDates(off).forEach(ds => {
         const d = new Date(ds + "T00:00:00");
@@ -3255,8 +3484,7 @@ function openDayPicker(idea) {
           b.onclick = () => showToast(`${displayDate(d)} already has "${taken}"`);
         } else {
           b.onclick = async () => {
-            await planMeal("weekly", ds, "dinner", idea.name, idea.kind === "recipe" ? idea.refId : undefined);
-            await update(ref(db, `dinnerIdeas/${idea.key}`), { day: ds });
+            await dwPlaceIdea(idea, ds);
             closeSheet();
             showToast(`Planned for ${displayDate(d)}`);
           };
@@ -3304,6 +3532,7 @@ function shopCollect() {
     let lines = [];
     if (idea.kind === "recipe")    { const r = recipeById(idea.refId); if (r) lines = r.ingredients || []; }
     else if (idea.kind === "goto") { const g = gotos.find(x => x.key === idea.refId); if (g) lines = g.items; }
+    else if (idea.kind === "idea") lines = idea.ingredients;
     lines.forEach(raw => {
       const text = String(raw).trim();
       if (!text || RX_SUBHEADS.includes(text.toLowerCase())) return;
