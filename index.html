@@ -61,6 +61,7 @@
 
   <!-- ── Meals Area ──────────────────────────────────────────── -->
   <div class="meals-area hidden" id="meals-area">
+    <div id="ideas-area"></div>
     <div class="meals-section-label">🍽️ Dinner Plan</div>
     <div class="week-nav">
       <button class="week-nav-btn" id="week-prev">◀</button>
@@ -172,6 +173,17 @@
         <button class="vacation-modal-cancel" id="vacation-confirm-cancel">Cancel</button>
         <button class="vacation-modal-add vacation-confirm-remove" id="vacation-confirm-remove">Yes, Remove It</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Bottom sheet used by the dinner-ideas wizard, go-to meals and shopping check -->
+  <div class="rx-overlay hidden" id="sheet-overlay">
+    <div class="rx-modal ma-modal">
+      <div class="rx-modal-head">
+        <span id="sheet-title">Dinner ideas</span>
+        <button class="rx-close" id="sheet-close" aria-label="Close">&#10005;</button>
+      </div>
+      <div class="rx-scroll" id="sheet-body"></div>
     </div>
   </div>
 

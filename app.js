@@ -2274,6 +2274,7 @@ async function moveItem(item, destStoreId) {
 
 // ── Meals: main render ────────────────────────────────────────────
 function renderMeals() {
+  renderIdeas();
   renderWeekNav();
   renderWeeklyGrid();
   syncTripToggleUI();
@@ -2670,3 +2671,685 @@ document.getElementById("favs-new-input").onkeydown = e => {
   if(e.key==="Escape") document.getElementById("favs-new-cancel").click();
 };
 
+
+// ════════════════════════════════════════════════════════════════
+// DINNER IDEAS — "Plan my week" wizard and go-to meals
+//
+// Planning a rigid Monday-to-Sunday never stuck, so this is looser: a few
+// questions produce a short LIST of dinners for the week (not tied to days).
+// Each idea can be swapped, dropped, ticked off when cooked, or dropped onto
+// a night. Ideas come from the family's own recipes AND from "go-to meals" -
+// the things you cook without a recipe (ribeye, BBQ chicken...). There is no
+// pantry inventory: before anything reaches the grocery list you just untick
+// what's already in the house.
+//
+// Stored per family:
+//   gotos/{id}        = { name, items: ["shopping item", ...] }
+//   dinnerIdeas/{id}  = { name, kind: recipe|goto|note, refId, order, cooked, day }
+// ════════════════════════════════════════════════════════════════
+
+// What Johnson's past meal plans showed they cook without a recipe.
+const GOTO_STARTER = familyId !== "johnson" ? [] : [
+  ["Ribeye",                   ["Ribeye steaks"]],
+  ["Tri tip",                  ["Tri-tip roast"]],
+  ["Ribs",                     ["Pork ribs", "BBQ sauce"]],
+  ["Hamburgers",               ["Ground beef", "Hamburger buns"]],
+  ["Cheddar ranch burgers",    ["Ground beef", "Cheddar cheese", "Ranch seasoning", "Hamburger buns"]],
+  ["Hawaiian grilled chicken", ["Chicken breasts", "Pineapple"]],
+  ["BBQ chicken",              ["Chicken", "BBQ sauce"]],
+  ["Smoked lamb chops",        ["Lamb chops"]],
+  ["Spaghetti",                ["Spaghetti noodles", "Pasta sauce", "Ground beef"]],
+  ["Chicken Alfredo",          ["Chicken breasts", "Fettuccine", "Alfredo sauce"]],
+  ["Street tacos",             ["Tortillas", "Taco meat", "Cilantro", "Limes"]],
+  ["Fried rice",               ["Rice", "Eggs", "Mixed veggies"]],
+];
+
+let gotos       = [];     // go-to meals, live from Firebase
+let dinnerIdeas = [];     // this week's ideas, live from Firebase
+let gotoEditing = null;   // null | { key|null }
+let sheetRender = null;   // redraws the open bottom sheet
+let sheetKind   = null;
+
+const asList = v => Array.isArray(v) ? v.filter(Boolean) : Object.values(v || {}).filter(Boolean);
+
+onValue(ref(db, "gotos"), snap => {
+  gotos = Object.entries(snap.val() || {}).map(([key, v]) => ({
+    key, name: v.name || "", items: asList(v.items).map(String),
+  })).filter(g => g.name).sort((a, b) => a.name.localeCompare(b.name));
+  if (activeStore === "meals") renderIdeas();
+  if (sheetRender && sheetKind === "gotos") sheetRender();
+});
+
+onValue(ref(db, "dinnerIdeas"), snap => {
+  dinnerIdeas = Object.entries(snap.val() || {}).map(([key, v]) => ({
+    key, name: v.name || "", kind: v.kind || "note", refId: v.refId || "",
+    order: Number(v.order) || 0, cooked: v.cooked === true, day: v.day || "",
+  })).filter(i => i.name).sort((a, b) => a.order - b.order);
+  if (activeStore === "meals") renderIdeas();
+  if (sheetRender && sheetKind === "shop") sheetRender();
+});
+
+// ── Small DOM helper and the shared bottom sheet ─────────────────
+function dwEl(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function openSheet(kind, title, render) {
+  sheetKind = kind; sheetRender = render;
+  document.getElementById("sheet-title").textContent = title;
+  document.getElementById("sheet-overlay").classList.remove("hidden");
+  render();
+}
+function sheetBody() {
+  const b = document.getElementById("sheet-body");
+  b.innerHTML = "";
+  return b;
+}
+function closeSheet() {
+  document.getElementById("sheet-overlay").classList.add("hidden");
+  sheetRender = null; sheetKind = null; gotoEditing = null;
+}
+document.getElementById("sheet-close").onclick = closeSheet;
+document.getElementById("sheet-overlay").addEventListener("click", e => {
+  if (e.target === document.getElementById("sheet-overlay")) closeSheet();
+});
+
+function dwPill(label, on, onclick, cls = "dw-pill") {
+  const b = dwEl("button", cls + (on ? " on" : ""), label);
+  b.type = "button"; b.onclick = onclick;
+  return b;
+}
+
+// ── Names ────────────────────────────────────────────────────────
+// "Ribeye, veggies," and "Chicken Alfredo - Sierra" are both just the meal's name.
+const dwClean = s => String(s || "").split(/\s[-\u2013\u2014]\s|,/)[0].trim().replace(/^./, c => c.toUpperCase());
+const dwKey   = s => String(s || "").toLowerCase().replace(/[^a-z]+/g, "").replace(/s$/, "");
+// Same meal under two names: one name contains the other ("Smoked lamb chops" / "Smoked Lamb Chops on Pellet Grill Recipe").
+function dwSame(a, b) {
+  const x = dwKey(dwClean(a)), y = dwKey(dwClean(b));
+  return x === y || (Math.min(x.length, y.length) >= 8 && (x.includes(y) || y.includes(x)));
+}
+const DW_NOT_MEAL =/^(out|leftovers?|eating out|eat out|take ?out|test|none|n\/a|game|at\b|dinner out|restaurant)/i;
+
+// Which protein a go-to is about, so the freezer can match it and a week
+// doesn't end up all chicken.
+function gotoProtein(name) {
+  const n = name.toLowerCase();
+  if (/chicken|turkey/.test(n))                          return "chicken";
+  if (/lamb/.test(n))                                    return "lamb";
+  if (/shrimp|salmon|fish|seafood|gamba|prawn|crab|scallop|lobster/.test(n)) return "seafood";
+  if (/ribeye|rib eye|steak|tri.?tip|burger|brisket|filet|beef|taco|spaghetti|meatball/.test(n)) return "beef";
+  if (/pork|ribs|bacon|sausage|ham\b|chops?/.test(n))    return "pork";
+  return "";
+}
+
+// ── Go-to suggestions from past plans ────────────────────────────
+function gotoSuggestions() {
+  const have = new Set(gotos.map(g => dwKey(g.name)));
+  const found = new Map();
+  Object.values(mealPlanData.weekly || {}).forEach(day => {
+    const t = day && day.dinner;
+    if (!t || day.dinnerRecipe || day.dinnerCook === "out") return;
+    const name = dwClean(t);
+    if (name.length < 3 || DW_NOT_MEAL.test(name)) return;
+    const k = dwKey(name);
+    if (have.has(k)) return;
+    const e = found.get(k) || { name, n: 0 };
+    e.n++; found.set(k, e);
+  });
+  return [...found.values()].sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
+}
+
+async function saveGoto(key, name, items) {
+  const data = { name, items };
+  if (key) await set(ref(db, `gotos/${key}`), data);
+  else     await push(ref(db, "gotos"), data);
+}
+
+// ── Go-to meals sheet ────────────────────────────────────────────
+function openGotoSheet() {
+  openSheet("gotos", "Go-to meals", renderGotoSheet);
+}
+
+function renderGotoSheet() {
+  const body = sheetBody();
+  body.appendChild(dwEl("p", "dw-note",
+    "Meals you make without a recipe. They get mixed in when you plan a week. Shopping items are optional."));
+
+  if (gotoEditing) {
+    const cur = gotoEditing.key ? gotos.find(g => g.key === gotoEditing.key) : null;
+    const form = dwEl("div", "dw-form");
+    const nameIn = dwEl("input", "dw-input");
+    nameIn.placeholder = "Meal name (BBQ chicken, Ribeye...)";
+    nameIn.value = cur ? cur.name : "";
+    const itemsIn = dwEl("textarea", "dw-input dw-area");
+    itemsIn.placeholder = "Shopping items, one per line (optional)";
+    itemsIn.value = cur ? cur.items.join("\n") : "";
+    const row = dwEl("div", "dw-row");
+    const save = dwEl("button", "dw-btn", "Save");
+    save.onclick = async () => {
+      const name = dwClean(nameIn.value);
+      if (!name) { showToast("Give it a name"); return; }
+      const dup = gotos.find(g => dwKey(g.name) === dwKey(name) && g.key !== (cur && cur.key));
+      if (dup) { showToast(`"${dup.name}" is already a go-to`); return; }
+      const items = itemsIn.value.split(/\n|,/).map(s => s.trim()).filter(Boolean);
+      await saveGoto(cur ? cur.key : null, name, items);
+      gotoEditing = null; renderGotoSheet();
+    };
+    const cancel = dwEl("button", "dw-btn ghost", "Cancel");
+    cancel.onclick = () => { gotoEditing = null; renderGotoSheet(); };
+    row.append(save, cancel);
+    form.append(nameIn, itemsIn, row);
+    body.appendChild(form);
+    setTimeout(() => nameIn.focus(), 50);
+    return;
+  }
+
+  const add = dwEl("button", "dw-btn", "+ Add a go-to meal");
+  add.onclick = () => { gotoEditing = { key: null }; renderGotoSheet(); };
+  body.appendChild(add);
+
+  body.appendChild(dwEl("div", "rx-h", `Your go-to meals (${gotos.length})`));
+  if (!gotos.length) {
+    body.appendChild(dwEl("p", "dw-note", "None yet."));
+    if (GOTO_STARTER.length) {
+      const seed = dwEl("button", "dw-btn ghost", `Start with my usual ${GOTO_STARTER.length}`);
+      seed.onclick = async () => {
+        await Promise.all(GOTO_STARTER.map(([name, items]) => saveGoto(null, name, items)));
+        showToast("Added your usual go-to meals");
+      };
+      body.appendChild(seed);
+    }
+  }
+  gotos.forEach(g => {
+    const row = dwEl("div", "dw-item");
+    const txt = dwEl("div", "dw-item-main");
+    txt.appendChild(dwEl("div", "dw-item-name", g.name));
+    if (g.items.length) txt.appendChild(dwEl("div", "dw-item-sub", g.items.join(", ")));
+    const edit = dwEl("button", "idea-act", "✏️");
+    edit.title = "Edit";
+    edit.onclick = () => { gotoEditing = { key: g.key }; renderGotoSheet(); };
+    const del = dwEl("button", "idea-act", "🗑️");
+    del.onclick = async () => { await remove(ref(db, `gotos/${g.key}`)); showToast(`Removed "${g.name}"`); };
+    row.append(txt, edit, del);
+    body.appendChild(row);
+  });
+
+  const sugg = gotoSuggestions();
+  if (sugg.length) {
+    body.appendChild(dwEl("div", "rx-h", "From your past meal plans"));
+    body.appendChild(dwEl("p", "dw-note", "Tap any you want to keep as a go-to."));
+    const chips = dwEl("div", "dw-pills");
+    sugg.forEach(s => {
+      const b = dwPill(`+ ${s.name}${s.n > 1 ? ` \u00d7${s.n}` : ""}`, false, async () => {
+        await saveGoto(null, s.name, []);
+        showToast(`Added "${s.name}" \u2014 tap \u270F\uFE0F to add shopping items`);
+      });
+      chips.appendChild(b);
+    });
+    body.appendChild(chips);
+  }
+}
+
+// ── Drafting a week ──────────────────────────────────────────────
+const DW_VIBES = [
+  ["quick", "⚡ Quick & easy"], ["fav", "⭐ Our favorites"], ["new", "🆕 Something new"],
+  ...(family.features.freezer ? [["freezer", "🧊 Use the freezer"]] : []),
+];
+const DW_MIX = [["go", "Mostly go-tos"], ["balanced", "A bit of both"], ["recipes", "Mostly recipes"]];
+
+const dw = { opts: { n: 5, vibes: new Set(), mix: "balanced", text: "" }, step: "ask", draft: [] };
+
+// Meals made in the last two weeks (or already planned ahead) sit out.
+function dwRecent() {
+  const names = new Set(), ids = new Set();
+  const from = new Date(); from.setDate(from.getDate() - 14);
+  const to   = new Date(); to.setDate(to.getDate() + 7);
+  const a = localDateStr(from), b = localDateStr(to);
+  Object.entries(mealPlanData.weekly || {}).forEach(([d, v]) => {
+    if (d < a || d > b || !v || !v.dinner) return;
+    names.add(dwKey(dwClean(v.dinner)));
+    if (v.dinnerRecipe) ids.add(v.dinnerRecipe);
+  });
+  return { names, ids };
+}
+
+// "tacos, no fish, chicken alfredo" -> things to include and words to avoid.
+function dwParse(text) {
+  const wants = [], avoid = [];
+  String(text || "").split(/[,;\n]+/).map(s => s.trim().toLowerCase()).filter(Boolean).forEach(p => {
+    const m = p.match(/^(?:no|not|skip|without|avoid|nothing with)\s+(.+)$/);
+    if (m) avoid.push(m[1].replace(/s$/, ""));
+    else   wants.push(p);
+  });
+  return { wants, avoid };
+}
+
+function dwPool(opts) {
+  const recent = dwRecent();
+  const { avoid } = dwParse(opts.text);
+  const blocked = (text, protein) => avoid.some(w => text.toLowerCase().includes(w) || protein === w);
+  const out = [];
+  gotos.forEach(g => {
+    const obj = { name: g.name, ingredients: g.items, protein: gotoProtein(g.name) };
+    if (blocked(g.name + " " + g.items.join(" "), obj.protein)) return;
+    out.push({ kind: "goto", name: g.name, refId: g.key, obj, recent: recent.names.has(dwKey(dwClean(g.name))) });
+  });
+  allRecipes().forEach(r => {
+    if (/breakfast|dessert/.test(r.dish || "") || String(r.box || "").startsWith("freezer")) return;
+    // Rubs, sauces and sides aren't dinners, and a stub recipe has nothing to shop for.
+    // A meatless "other main" is usually a drink, side or sauce, so meatless needs a real dish type.
+    if (r.protein === "meatless" && !/pasta|mexican|soup|casserole|sandwich|asian|salad/.test(r.dish || "")) return;
+    if (r.protein === "none" || (r.ingredients || []).length < 3 ||
+        /\b(rub|sauce|dressing|marinade|seasoning|dip|glaze|salsa)\s*$/i.test(r.name) ||
+        /\b(baked beans|pancakes?|waffles?|smokies|cocoa|cookies?|brownies?|muffins?|punch|lemonade|smoothie|coleslaw)\b/i.test(r.name)) return;
+    const n = ratingOf(r);
+    if (n > 0 && n <= 2) return;                       // you told us you didn't love it
+    if (blocked(r.name + " " + (r.ingredients || []).join(" "), r.protein)) return;
+    out.push({ kind: "recipe", name: r.name, refId: r.id, obj: r,
+      recent: recent.ids.has(r.id) || recent.names.has(dwKey(dwClean(r.name))) });
+  });
+  return out;
+}
+
+function dwScore(c, opts) {
+  const o = c.obj, why = [];
+  let s = Math.random();
+  const rate = c.kind === "recipe" ? ratingOf(o) : 0;
+  if (rate >= 4) { s += opts.vibes.has("fav") ? 1.2 : 0.35; why.push("⭐ favorite"); }
+  if (opts.vibes.has("new") && c.kind === "recipe" && !rate) { s += 1; why.push("🆕 not tried yet"); }
+  const fz = family.features.freezer && freezerMatches(o).length > 0;
+  if (fz) { s += opts.vibes.has("freezer") ? 2 : 0.3; why.push("🧊 in the freezer"); }
+  const t = c.kind === "goto" ? 30 : totalMinutes(o);
+  if (opts.vibes.has("quick")) { if (t && t <= 45) { s += 1; why.push("⚡ quick"); } else if (t > 60) s -= 0.8; }
+  if (c.recent) s -= 3;
+  c.why = why;
+  return s;
+}
+
+function dwItem(c) {
+  return { kind: c.kind, name: c.name, refId: c.refId || "", protein: c.obj ? (c.obj.protein || "") : "", why: c.why || [] };
+}
+
+// Pick `count` more dinners that aren't already in `keep`: best-scoring first,
+// mixed between go-tos and recipes as asked, and no more than two of one protein.
+function dwDraft(opts, count, keep) {
+  if (count <= 0) return [];
+  const pool = dwPool(opts).filter(c => !keep.some(k => dwSame(k.name, c.name)));
+  pool.forEach(c => { c.score = dwScore(c, opts); });
+  pool.sort((a, b) => b.score - a.score);
+
+  const share  = { go: 0.7, balanced: 0.4, recipes: 0.15 }[opts.mix] || 0.4;
+  const total  = keep.length + count;
+  const wantGo = Math.round(total * share) - keep.filter(k => k.kind === "goto").length;
+
+  const picks = [], prot = {};
+  keep.forEach(k => { if (k.protein) prot[k.protein] = (prot[k.protein] || 0) + 1; });
+  const take = (kind, limit, cap) => {
+    for (const c of pool) {
+      if (picks.length >= count || limit <= 0) break;
+      if ((kind && c.kind !== kind) || picks.includes(c)) continue;
+      if (picks.some(p => dwSame(p.name, c.name))) continue;       // "Smoked lamb chops" and its recipe
+      const p = c.obj.protein;
+      if (cap && p && p !== "meatless" && (prot[p] || 0) >= 2) continue;
+      picks.push(c); limit--;
+      if (p) prot[p] = (prot[p] || 0) + 1;
+    }
+  };
+  take("goto",   Math.max(0, wantGo), true);
+  take("recipe", count - picks.length, true);
+  take("goto",   count - picks.length, true);
+  take(null,     count - picks.length, false);          // short of options: relax the protein cap
+  return picks.map(dwItem);
+}
+
+function dwBuild(opts) {
+  const { wants } = dwParse(opts.text);
+  const pool  = dwPool(opts);
+  const items = [];
+  wants.forEach(w => {
+    if (items.length >= opts.n) return;
+    const hit = pool.filter(c => c.name.toLowerCase().includes(w))
+      .sort((a, b) => (b.kind === "goto") - (a.kind === "goto") || ratingOf(b.obj) - ratingOf(a.obj))[0];
+    if (hit && items.some(i => i.name === hit.name)) return;
+    items.push(hit ? dwItem(hit) : { kind: "note", name: w.replace(/^./, c => c.toUpperCase()), refId: "", protein: "", why: ["you asked for it"] });
+  });
+  return items.concat(dwDraft(opts, opts.n - items.length, items));
+}
+
+// ── The wizard ───────────────────────────────────────────────────
+function openWizard() {
+  dw.step = "ask"; dw.draft = [];
+  openSheet("wizard", "Plan my week", renderWizard);
+}
+
+function renderWizard() {
+  const body = sheetBody();
+  const o = dw.opts;
+
+  if (dw.step === "ask") {
+    body.appendChild(dwEl("div", "rx-h", "How many dinners do we need?"));
+    const nRow = dwEl("div", "dw-pills");
+    [2, 3, 4, 5, 6, 7].forEach(n => nRow.appendChild(dwPill(String(n), o.n === n, () => { o.n = n; renderWizard(); })));
+    body.appendChild(nRow);
+    body.appendChild(dwEl("p", "dw-note", "Skip nights you're out or having leftovers. Ideas aren't tied to days."));
+
+    body.appendChild(dwEl("div", "rx-h", "What kind of week?"));
+    const vRow = dwEl("div", "dw-pills");
+    DW_VIBES.forEach(([id, label]) => vRow.appendChild(dwPill(label, o.vibes.has(id), () => {
+      if (o.vibes.has(id)) o.vibes.delete(id); else o.vibes.add(id);
+      renderWizard();
+    })));
+    body.appendChild(vRow);
+
+    // The mix only means something once there are go-to meals to mix in.
+    if (gotos.length) {
+      body.appendChild(dwEl("div", "rx-h", "Go-to meals or recipes?"));
+      const mRow = dwEl("div", "dw-pills");
+      DW_MIX.forEach(([id, label]) => mRow.appendChild(dwPill(label, o.mix === id, () => { o.mix = id; renderWizard(); })));
+      body.appendChild(mRow);
+    }
+    const link = dwEl("button", "dw-link",
+      gotos.length ? `Go-to meals: ${gotos.length} saved \u00b7 manage` : "No go-to meals yet \u00b7 add some");
+    link.onclick = () => { closeSheet(); openGotoSheet(); };
+    body.appendChild(link);
+
+    body.appendChild(dwEl("div", "rx-h", "Anything specific? (optional)"));
+    const txt = dwEl("input", "dw-input");
+    txt.placeholder = "tacos one night, no fish\u2026";
+    txt.value = o.text;
+    txt.oninput = () => { o.text = txt.value; };
+    txt.onkeydown = e => { if (e.key === "Enter") go.click(); };
+    body.appendChild(txt);
+
+    const go = dwEl("button", "dw-btn big", "Show me a week");
+    go.onclick = () => {
+      dw.draft = dwBuild(o);
+      if (!dw.draft.length) { showToast("Nothing to pick from yet \u2014 add some go-to meals or recipes"); return; }
+      dw.step = "draft"; renderWizard();
+    };
+    body.appendChild(go);
+    return;
+  }
+
+  if (dw.step === "draft") {
+    body.appendChild(dwEl("div", "rx-h", `${dw.draft.length} dinner${dw.draft.length === 1 ? "" : "s"} \u2014 swap anything you don't like`));
+    dw.draft.forEach((it, i) => {
+      const row = dwEl("div", "dw-item");
+      const main = dwEl("div", "dw-item-main");
+      main.appendChild(dwEl("div", "dw-item-name", it.name));
+      const sub = [it.kind === "goto" ? "go-to" : it.kind === "recipe" ? "recipe" : "", ...it.why].filter(Boolean).join(" \u00b7 ");
+      if (sub) main.appendChild(dwEl("div", "dw-item-sub", sub));
+      const swap = dwEl("button", "idea-act", "🔄"); swap.title = "Swap for something else";
+      swap.onclick = () => {
+        const rest = dw.draft.filter((_, j) => j !== i);
+        const next = dwDraft(o, 1, rest)[0];
+        if (!next) { showToast("No other ideas to swap in"); return; }
+        dw.draft[i] = next; renderWizard();
+      };
+      const del = dwEl("button", "idea-act", "✕"); del.title = "Drop it";
+      del.onclick = () => { dw.draft.splice(i, 1); renderWizard(); };
+      row.append(main, swap, del);
+      body.appendChild(row);
+    });
+
+    const more = dwEl("button", "dw-btn ghost", "+ One more");
+    more.onclick = () => {
+      const next = dwDraft(o, 1, dw.draft)[0];
+      if (!next) { showToast("No more ideas to add"); return; }
+      dw.draft.push(next); renderWizard();
+    };
+    const again = dwEl("button", "dw-btn ghost", "🎲 Try a different week");
+    again.onclick = () => { dw.draft = dwBuild(o); renderWizard(); };
+    const row2 = dwEl("div", "dw-row"); row2.append(more, again);
+    body.appendChild(row2);
+
+    if (dinnerIdeas.some(i => !i.cooked)) {
+      body.appendChild(dwEl("p", "dw-note", "Saving replaces the ideas you have now."));
+    }
+    const save = dwEl("button", "dw-btn big", "Save this week");
+    save.disabled = !dw.draft.length;
+    save.onclick = async () => { await saveIdeas(dw.draft); dw.step = "done"; renderWizard(); };
+    const back = dwEl("button", "dw-link", "\u2190 Change my answers");
+    back.onclick = () => { dw.step = "ask"; renderWizard(); };
+    body.append(save, back);
+    return;
+  }
+
+  // done
+  body.appendChild(dwEl("div", "dw-done-emoji", "🎉"));
+  body.appendChild(dwEl("div", "dw-done-title", "Your week is saved"));
+  body.appendChild(dwEl("p", "dw-note center", "It's at the top of the Meals tab. Put dinners on nights, swap them, or tick them off whenever."));
+  const shop = dwEl("button", "dw-btn big", "🛒 Check what we need to buy");
+  shop.onclick = () => { closeSheet(); openShopCheck(); };
+  const close = dwEl("button", "dw-btn ghost", "Done");
+  close.onclick = closeSheet;
+  body.append(shop, close);
+}
+
+async function saveIdeas(list) {
+  const obj = {};
+  list.forEach((x, i) => {
+    const key = push(ref(db, "dinnerIdeas")).key;
+    obj[key] = { name: x.name, kind: x.kind, order: i, cooked: false, ...(x.refId ? { refId: x.refId } : {}) };
+  });
+  await set(ref(db, "dinnerIdeas"), list.length ? obj : null);
+}
+
+async function addIdea(item, order) {
+  await push(ref(db, "dinnerIdeas"), {
+    name: item.name, kind: item.kind, order, cooked: false, ...(item.refId ? { refId: item.refId } : {}),
+  });
+}
+
+// ── The ideas card on the Meals tab ──────────────────────────────
+function renderIdeas() {
+  const area = document.getElementById("ideas-area");
+  if (!area) return;
+  area.innerHTML = "";
+  const card = dwEl("div", "ideas-card");
+
+  const head = dwEl("div", "ideas-head");
+  head.appendChild(dwEl("div", "ideas-title", "✨ Dinner ideas"));
+  const plan = dwEl("button", "dw-btn small", dinnerIdeas.length ? "Plan a new week" : "Plan my week");
+  plan.onclick = openWizard;
+  head.appendChild(plan);
+  card.appendChild(head);
+
+  if (!dinnerIdeas.length) {
+    card.appendChild(dwEl("p", "dw-note", "Answer a few questions and get a list of dinners for the week. No days to commit to."));
+  }
+
+  dinnerIdeas.forEach(idea => {
+    const row = dwEl("div", "idea-row" + (idea.cooked ? " cooked" : ""));
+    const circle = dwEl("button", "idea-circle", idea.cooked ? "✓" : "");
+    circle.title = idea.cooked ? "Not cooked yet" : "We cooked it";
+    circle.onclick = () => update(ref(db, `dinnerIdeas/${idea.key}`), { cooked: !idea.cooked });
+
+    const main = dwEl("div", "idea-main");
+    const recipe = idea.kind === "recipe" ? recipeById(idea.refId) : null;
+    const nm = dwEl("div", "idea-name", idea.name);
+    if (recipe) { nm.classList.add("link"); nm.onclick = () => openRecipe(recipe); }
+    main.appendChild(nm);
+    const tags = [];
+    if (idea.kind === "recipe") tags.push("recipe");
+    if (idea.kind === "goto") tags.push("go-to");
+    const planned = idea.day && ((mealPlanData.weekly || {})[idea.day] || {}).dinner;
+    if (planned && dwKey(planned) === dwKey(idea.name)) {
+      tags.push("📅 " + new Date(idea.day + "T00:00:00").toLocaleDateString("en-US", { weekday: "short" }));
+    }
+    if (tags.length) main.appendChild(dwEl("div", "idea-sub", tags.join(" \u00b7 ")));
+
+    const cal = dwEl("button", "idea-act", "📅"); cal.title = "Put it on a night";
+    cal.onclick = () => openDayPicker(idea);
+    const swap = dwEl("button", "idea-act", "🔄"); swap.title = "Swap for something else";
+    swap.onclick = async () => {
+      const next = dwDraft(dw.opts, 1, dinnerIdeas.filter(i => i.key !== idea.key))[0];
+      if (!next) { showToast("No other ideas to swap in"); return; }
+      await set(ref(db, `dinnerIdeas/${idea.key}`),
+        { name: next.name, kind: next.kind, order: idea.order, cooked: false, ...(next.refId ? { refId: next.refId } : {}) });
+    };
+    const del = dwEl("button", "idea-act", "✕"); del.title = "Remove";
+    del.onclick = () => remove(ref(db, `dinnerIdeas/${idea.key}`));
+    row.append(circle, main, cal, swap, del);
+    card.appendChild(row);
+  });
+
+  const foot = dwEl("div", "ideas-foot");
+  if (dinnerIdeas.length) {
+    const more = dwEl("button", "dw-btn ghost small", "+ One more");
+    more.onclick = async () => {
+      const next = dwDraft(dw.opts, 1, dinnerIdeas)[0];
+      if (!next) { showToast("No more ideas to add"); return; }
+      await addIdea(next, Math.max(-1, ...dinnerIdeas.map(i => i.order)) + 1);
+    };
+    const shop = dwEl("button", "dw-btn ghost small", "🛒 What do we need?");
+    shop.onclick = openShopCheck;
+    foot.append(more, shop);
+  }
+  const gt = dwEl("button", "dw-btn ghost small", `Go-to meals (${gotos.length})`);
+  gt.onclick = openGotoSheet;
+  foot.appendChild(gt);
+  card.appendChild(foot);
+  area.appendChild(card);
+}
+
+// ── Put an idea on a night ───────────────────────────────────────
+function openDayPicker(idea) {
+  openSheet("day", "Put it on a night", () => {
+    const body = sheetBody();
+    body.appendChild(dwEl("div", "ma-meal", idea.name));
+    [0, 1].forEach(off => {
+      body.appendChild(dwEl("div", "rx-planhead", WEEK_LABELS[off] + " \u2014 dinner"));
+      const row = dwEl("div", "ma-dayrow");
+      weekDates(off).forEach(ds => {
+        const d = new Date(ds + "T00:00:00");
+        const taken = ((mealPlanData.weekly || {})[ds] || {}).dinner;
+        const b = dwEl("button", "ma-day" + (isToday(d) ? " today" : "") + (taken ? " current" : ""),
+          d.toLocaleDateString("en-US", { weekday: "short" }));
+        if (taken) {
+          b.title = `Already planned: ${taken}`;
+          b.onclick = () => showToast(`${displayDate(d)} already has "${taken}"`);
+        } else {
+          b.onclick = async () => {
+            await planMeal("weekly", ds, "dinner", idea.name, idea.kind === "recipe" ? idea.refId : undefined);
+            await update(ref(db, `dinnerIdeas/${idea.key}`), { day: ds });
+            closeSheet();
+            showToast(`Planned for ${displayDate(d)}`);
+          };
+        }
+        row.appendChild(b);
+      });
+      body.appendChild(row);
+    });
+    body.appendChild(dwEl("p", "dw-note", "Nights that already have a dinner are grayed out."));
+  });
+}
+
+// ── "Do we already have it?" shopping check ──────────────────────
+// Nothing is remembered about what's in the house. Every ingredient starts as
+// "need it"; pantry staples (salt, oil, spices, flour...) and anything the
+// freezer already covers start as "have it". Tap a row to flip it, then add
+// the rest to the grocery list in one go.
+const SHOP_STAPLES = /\b(salt|pepper|olive oil|vegetable oil|canola oil|cooking oil|avocado oil|sesame oil|oil|cooking spray|nonstick spray|water|flour|sugar|baking soda|baking powder|garlic powder|onion powder|paprika|cumin|chili powder|oregano|thyme|cinnamon|italian seasoning|vanilla|cornstarch)\b/i;
+
+function isStaple(line) {
+  const t = line.toLowerCase()
+    .replace(/\b(bell|red|green|yellow|jalape\w*|poblano|chili|cayenne|sweet|banana)\s+peppers?\b/g, "")
+    .replace(/pepper jack|water chestnuts?|peppercorns?/g, "");
+  return SHOP_STAPLES.test(t);
+}
+
+// A line like "2 lb chicken thighs" is covered when the freezer holds that cut.
+function freezerCovers(line) {
+  if (!family.features.freezer) return null;
+  const norm = fzNormalize(line), words = new Set(fzWords(line));
+  return freezerItems.find(i => {
+    const protein = fzCategory(i.category).protein;
+    if (i.qty <= 0 || !protein) return false;
+    const needs = fzItemNeeds(i.name);
+    return needs.length > 0 && needs.every(options =>
+      options.some(t => FZ_MODIFIERS.has(t) ? new RegExp(`\\b${t}\\s+${protein}`).test(norm) : words.has(t)));
+  }) || null;
+}
+
+const shop = { store: "shopping", rows: [], showStaples: false };
+
+function shopCollect() {
+  const rows = new Map();
+  dinnerIdeas.filter(i => !i.cooked).forEach(idea => {
+    let lines = [];
+    if (idea.kind === "recipe")    { const r = recipeById(idea.refId); if (r) lines = r.ingredients || []; }
+    else if (idea.kind === "goto") { const g = gotos.find(x => x.key === idea.refId); if (g) lines = g.items; }
+    lines.forEach(raw => {
+      const text = String(raw).trim();
+      if (!text || RX_SUBHEADS.includes(text.toLowerCase())) return;
+      const k = text.toLowerCase();
+      const row = rows.get(k) || { text, meals: [], staple: isStaple(text), freezer: freezerCovers(text) };
+      if (!row.meals.includes(idea.name)) row.meals.push(idea.name);
+      rows.set(k, row);
+    });
+  });
+  return [...rows.values()].map(r => ({ ...r, have: r.staple || !!r.freezer }));
+}
+
+function openShopCheck() {
+  if (!dinnerIdeas.some(i => !i.cooked)) { showToast("Plan some dinners first"); return; }
+  shop.rows = shopCollect(); shop.showStaples = false;
+  openSheet("shop", "What do we need?", renderShopCheck);
+}
+
+function renderShopCheck() {
+  const body = sheetBody();
+  const visible = shop.rows.filter(r => shop.showStaples || !r.staple);
+  const hidden  = shop.rows.length - visible.length;
+
+  body.appendChild(dwEl("p", "dw-note", "Tap anything you already have. The rest goes on your grocery list."));
+  if (!visible.length) {
+    body.appendChild(dwEl("p", "dw-note", "Your picks don't list any ingredients yet \u2014 add shopping items to go-to meals with \u270F\uFE0F."));
+  }
+  visible.forEach(r => {
+    const row = dwEl("div", "shop-row" + (r.have ? " have" : ""));
+    row.appendChild(dwEl("span", "shop-box", r.have ? "✓" : ""));
+    const main = dwEl("div", "shop-main");
+    main.appendChild(dwEl("div", "shop-text", r.text));
+    const sub = [r.freezer ? "🧊 in your freezer" : "", r.staple ? "pantry staple" : "",
+      r.meals.length ? "for " + r.meals.join(", ") : ""].filter(Boolean).join(" \u00b7 ");
+    if (sub) main.appendChild(dwEl("div", "shop-sub", sub));
+    row.appendChild(main);
+    row.onclick = () => { r.have = !r.have; renderShopCheck(); };
+    body.appendChild(row);
+  });
+
+  if (hidden) {
+    const t = dwEl("button", "dw-link", `${hidden} pantry staple${hidden === 1 ? "" : "s"} hidden \u00b7 show`);
+    t.onclick = () => { shop.showStaples = true; renderShopCheck(); };
+    body.appendChild(t);
+  }
+
+  body.appendChild(dwEl("div", "rx-h", "Add to"));
+  const stores = dwEl("div", "rx-stores");
+  STORES.forEach(s => {
+    const b = dwEl("button", "rx-store" + (shop.store === s.id ? " on" : ""), `${s.emoji} ${s.name}`);
+    if (shop.store === s.id) { b.style.background = s.color; b.style.borderColor = s.color; }
+    b.onclick = () => { shop.store = s.id; renderShopCheck(); };
+    stores.appendChild(b);
+  });
+  body.appendChild(stores);
+
+  const need = visible.filter(r => !r.have);
+  const add = dwEl("button", "dw-btn big", need.length ? `Add ${need.length} item${need.length === 1 ? "" : "s"} to the list` : "Nothing to add");
+  add.disabled = !need.length;
+  add.onclick = async () => {
+    const have = new Set(getItems(shop.store).map(i => i.text.toLowerCase()));
+    const fresh = need.map(r => r.text).filter(t => { const k = t.toLowerCase(); if (have.has(k)) return false; have.add(k); return true; });
+    await Promise.all(fresh.map(t => push(ref(db, `lists/${shop.store}`), { text: t })));
+    closeSheet();
+    const store = STORES.find(s => s.id === shop.store);
+    showToast(fresh.length ? `Added ${fresh.length} item${fresh.length === 1 ? "" : "s"} to ${store.name}` : "Those are already on the list");
+  };
+  body.appendChild(add);
+}

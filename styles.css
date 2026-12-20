@@ -668,3 +668,63 @@
 .rx-stars-mini {
   font-size: 13px; letter-spacing: 1px; color: #E8A33D;
 }
+
+/* ── Dinner ideas, go-to meals, shopping check ─────────────────── */
+.ideas-card { background: #fff; border-radius: 14px; padding: 12px 14px; margin-bottom: 16px;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.06); border: 1px solid #f0f0f2; }
+.ideas-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+.ideas-title { font-size: 15px; font-weight: 700; color: #2E7D32; }
+.ideas-foot { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+.idea-row { display: flex; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid #f2f2f5; min-width: 0; }
+.idea-circle { flex-shrink: 0; width: 24px; height: 24px; border-radius: 50%; border: 2px solid #2E7D32;
+  background: #fff; color: #fff; font-size: 13px; font-weight: 700; line-height: 1; cursor: pointer; padding: 0; }
+.idea-row.cooked .idea-circle { background: #2E7D32; }
+.idea-main { flex: 1; min-width: 0; }
+.idea-name { font-size: 15px; font-weight: 600; color: #111; overflow-wrap: anywhere; }
+.idea-name.link { cursor: pointer; text-decoration: underline; text-decoration-color: #cfd8cf; text-underline-offset: 3px; }
+.idea-row.cooked .idea-name { color: #aaa; text-decoration: line-through; }
+.idea-sub { font-size: 11.5px; color: #999; margin-top: 1px; }
+.idea-act { flex-shrink: 0; background: none; border: none; cursor: pointer; font-size: 16px; padding: 6px;
+  line-height: 1; opacity: .6; color: #666; font-family: inherit; }
+.idea-act:active { opacity: 1; }
+
+.dw-btn { font-family: inherit; font-size: 14px; font-weight: 700; padding: 11px 16px; border-radius: 10px;
+  border: 1.5px solid #2E7D32; background: #2E7D32; color: #fff; cursor: pointer; }
+.dw-btn.ghost { background: #fff; color: #2E7D32; }
+.dw-btn.small { font-size: 12.5px; padding: 8px 12px; }
+.dw-btn.big { width: 100%; font-size: 15.5px; padding: 14px; margin-top: 18px; }
+.dw-btn:disabled { opacity: .4; cursor: default; }
+.dw-link { display: block; background: none; border: 0; padding: 10px 0 0; font-family: inherit;
+  font-size: 12.5px; font-weight: 600; color: #2E7D32; cursor: pointer; text-align: left; }
+.dw-note { font-size: 12.5px; color: #888; margin: 8px 0; line-height: 1.4; }
+.dw-note.center { text-align: center; }
+.dw-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+
+.dw-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.dw-pill { font-family: inherit; font-size: 13.5px; font-weight: 700; padding: 10px 14px; border-radius: 999px;
+  border: 1.5px solid #ddd; background: #fff; color: #444; cursor: pointer; }
+.dw-pill.on { background: #2E7D32; border-color: #2E7D32; color: #fff; }
+
+.dw-input { width: 100%; box-sizing: border-box; font-family: inherit; font-size: 15px; padding: 11px 13px;
+  border: 1.5px solid #ddd; border-radius: 10px; outline: none; color: #111; background: #fff; }
+.dw-input:focus { border-color: #4CAF50; }
+.dw-area { min-height: 96px; resize: vertical; margin-top: 8px; }
+.dw-form { margin-top: 10px; }
+
+.dw-item { display: flex; align-items: center; gap: 6px; padding: 10px 0; border-bottom: 1px solid #f2f2f5; }
+.dw-item-main { flex: 1; min-width: 0; }
+.dw-item-name { font-size: 15px; font-weight: 600; color: #111; overflow-wrap: anywhere; }
+.dw-item-sub { font-size: 12px; color: #999; margin-top: 2px; overflow-wrap: anywhere; }
+
+.dw-done-emoji { font-size: 44px; text-align: center; margin-top: 8px; }
+.dw-done-title { font-size: 18px; font-weight: 700; text-align: center; color: #111; }
+
+.shop-row { display: flex; align-items: center; gap: 12px; padding: 11px 4px; border-bottom: 1px solid #f2f2f5; cursor: pointer; }
+.shop-box { flex-shrink: 0; width: 22px; height: 22px; border-radius: 6px; border: 2px solid #2E7D32;
+  display: flex; align-items: center; justify-content: center; color: #fff; font-size: 13px; font-weight: 700; }
+.shop-row.have .shop-box { background: #bbb; border-color: #bbb; }
+.shop-main { flex: 1; min-width: 0; }
+.shop-text { font-size: 14.5px; color: #222; overflow-wrap: anywhere; }
+.shop-row.have .shop-text { color: #aaa; text-decoration: line-through; }
+.shop-sub { font-size: 11.5px; color: #999; margin-top: 1px; }
