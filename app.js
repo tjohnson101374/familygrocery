@@ -2939,7 +2939,7 @@ function dwPool(opts) {
     out.push({ kind: "goto", name: g.name, refId: g.key, obj, recent: recent.names.has(dwKey(dwClean(g.name))) });
   });
   allRecipes().forEach(r => {
-    if (/breakfast|dessert/.test(r.dish || "") || String(r.box || "").startsWith("freezer")) return;
+    if (/breakfast|dessert/.test(r.dish || "")) return;
     // Rubs, sauces and sides aren't dinners, and a stub recipe has nothing to shop for.
     // A meatless "other main" is usually a drink, side or sauce, so meatless needs a real dish type.
     if (r.protein === "meatless" && !/pasta|mexican|soup|casserole|sandwich|asian|salad/.test(r.dish || "")) return;
@@ -2978,7 +2978,7 @@ function dwItem(c) {
 // mixed between go-tos and recipes as asked, and no more than two of one protein.
 function dwDraft(opts, count, keep) {
   if (count <= 0) return [];
-  const pool = dwPool(opts).filter(c => !keep.some(k => dwSame(k.name, c.name)));
+  const pool = dwPool(opts).filter(c => !dwPassed.has(dwKey(dwClean(c.name))) && !keep.some(k => dwSame(k.name, c.name)));
   pool.forEach(c => { c.score = dwScore(c, opts); });
   pool.sort((a, b) => b.score - a.score);
 
@@ -3006,6 +3006,26 @@ function dwDraft(opts, count, keep) {
   return picks.map(dwItem);
 }
 
+// Dinners you swapped away or dropped. They stay out of every later swap, so
+// tapping 🔄 keeps walking through new ideas instead of bouncing between the
+// same two. Once everything has been offered, it starts over.
+const dwPassed = new Set();
+const dwPass   = name => dwPassed.add(dwKey(dwClean(name)));
+
+// One replacement dinner. `keep` is the rest of the week, `current` the dinner
+// being replaced (or null when just adding one).
+function dwNext(opts, keep, current) {
+  if (current) dwPass(current.name);
+  let pick = dwDraft(opts, 1, keep)[0];
+  if (!pick && dwPassed.size) {
+    dwPassed.clear();
+    if (current) dwPass(current.name);
+    pick = dwDraft(opts, 1, keep)[0];
+    if (pick) showToast("That's everything \u2014 starting over");
+  }
+  return pick || null;
+}
+
 function dwBuild(opts) {
   const { wants } = dwParse(opts.text);
   const pool  = dwPool(opts);
@@ -3022,7 +3042,7 @@ function dwBuild(opts) {
 
 // ── The wizard ───────────────────────────────────────────────────
 function openWizard() {
-  dw.step = "ask"; dw.draft = [];
+  dw.step = "ask"; dw.draft = []; dwPassed.clear();
   openSheet("wizard", "Plan my week", renderWizard);
 }
 
@@ -3086,24 +3106,24 @@ function renderWizard() {
       const swap = dwEl("button", "idea-act", "🔄"); swap.title = "Swap for something else";
       swap.onclick = () => {
         const rest = dw.draft.filter((_, j) => j !== i);
-        const next = dwDraft(o, 1, rest)[0];
+        const next = dwNext(o, rest, dw.draft[i]);
         if (!next) { showToast("No other ideas to swap in"); return; }
         dw.draft[i] = next; renderWizard();
       };
       const del = dwEl("button", "idea-act", "✕"); del.title = "Drop it";
-      del.onclick = () => { dw.draft.splice(i, 1); renderWizard(); };
+      del.onclick = () => { dwPass(it.name); dw.draft.splice(i, 1); renderWizard(); };
       row.append(main, swap, del);
       body.appendChild(row);
     });
 
     const more = dwEl("button", "dw-btn ghost", "+ One more");
     more.onclick = () => {
-      const next = dwDraft(o, 1, dw.draft)[0];
+      const next = dwNext(o, dw.draft, null);
       if (!next) { showToast("No more ideas to add"); return; }
       dw.draft.push(next); renderWizard();
     };
     const again = dwEl("button", "dw-btn ghost", "🎲 Try a different week");
-    again.onclick = () => { dw.draft = dwBuild(o); renderWizard(); };
+    again.onclick = () => { dw.draft.forEach(it => dwPass(it.name)); dw.draft = dwBuild(o); renderWizard(); };
     const row2 = dwEl("div", "dw-row"); row2.append(more, again);
     body.appendChild(row2);
 
@@ -3187,7 +3207,7 @@ function renderIdeas() {
     cal.onclick = () => openDayPicker(idea);
     const swap = dwEl("button", "idea-act", "🔄"); swap.title = "Swap for something else";
     swap.onclick = async () => {
-      const next = dwDraft(dw.opts, 1, dinnerIdeas.filter(i => i.key !== idea.key))[0];
+      const next = dwNext(dw.opts, dinnerIdeas.filter(i => i.key !== idea.key), idea);
       if (!next) { showToast("No other ideas to swap in"); return; }
       await set(ref(db, `dinnerIdeas/${idea.key}`),
         { name: next.name, kind: next.kind, order: idea.order, cooked: false, ...(next.refId ? { refId: next.refId } : {}) });
@@ -3202,7 +3222,7 @@ function renderIdeas() {
   if (dinnerIdeas.length) {
     const more = dwEl("button", "dw-btn ghost small", "+ One more");
     more.onclick = async () => {
-      const next = dwDraft(dw.opts, 1, dinnerIdeas)[0];
+      const next = dwNext(dw.opts, dinnerIdeas, null);
       if (!next) { showToast("No more ideas to add"); return; }
       await addIdea(next, Math.max(-1, ...dinnerIdeas.map(i => i.order)) + 1);
     };
